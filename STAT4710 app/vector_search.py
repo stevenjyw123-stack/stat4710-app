@@ -2,13 +2,9 @@ import os
 import re
 import numpy as np
 import pandas as pd
+from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None
 
 try:
     from sentence_transformers import SentenceTransformer
@@ -31,7 +27,7 @@ class InternshipSearchEngine:
             axis=1,
         )
 
-        # 1. Lexical sparse vectorizers (always available offline)
+        # 1. Sparse lexical vectorizers (word n-grams + character n-grams)
         self.word_vectorizer = TfidfVectorizer(
             stop_words="english",
             ngram_range=(1, 2),
@@ -46,72 +42,55 @@ class InternshipSearchEngine:
         self.word_matrix = self.word_vectorizer.fit_transform(self.df["combined_text"])
         self.char_matrix = self.char_vectorizer.fit_transform(self.df["combined_text"])
 
-        # 2. Dense embedding setup (OpenAI API -> local SentenceTransformer -> None)
+        # 2. Local Dense Embedding setup (SentenceTransformer if installed, else local SVD dense space)
         self.dense_backend = "none"
         self.dense_matrix = None
-        self.openai_client = None
-        self.embedding_model = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small").strip()
         self.local_st_model = None
+        self.svd_model = None
+        self._init_local_dense_embeddings()
 
-        self._init_dense_embeddings()
-
-    def _init_dense_embeddings(self):
+    def _init_local_dense_embeddings(self):
         texts = self.df["combined_text"].tolist()
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
-        base_url = os.getenv("OPENAI_BASE_URL", "").strip() or None
 
-        # Priority 1: OpenAI Dense Embeddings
-        if api_key and OpenAI is not None:
-            try:
-                kwargs = {"api_key": api_key}
-                if base_url:
-                    kwargs["base_url"] = base_url
-                self.openai_client = OpenAI(**kwargs)
-                resp = self.openai_client.embeddings.create(
-                    model=self.embedding_model,
-                    input=texts,
-                )
-                vecs = np.array([item.embedding for item in resp.data], dtype=np.float32)
-                norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-                self.dense_matrix = vecs / np.maximum(norms, 1e-12)
-                self.dense_backend = f"openai:{self.embedding_model}"
-                return
-            except Exception:
-                self.openai_client = None
-                self.dense_matrix = None
-
-        # Priority 2: Local SentenceTransformer Dense Embeddings (if installed)
         if SentenceTransformer is not None:
             try:
                 local_name = os.getenv("LOCAL_EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip()
                 self.local_st_model = SentenceTransformer(local_name)
                 vecs = self.local_st_model.encode(texts, normalize_embeddings=True)
                 self.dense_matrix = np.array(vecs, dtype=np.float32)
-                self.dense_backend = f"local:{local_name}"
+                self.dense_backend = f"st:{local_name}"
                 return
             except Exception:
                 self.local_st_model = None
                 self.dense_matrix = None
 
-        self.dense_backend = "none"
+        # Offline dense semantic subspace via TruncatedSVD (no API key required)
+        n_features = self.word_matrix.shape[1]
+        n_samples = self.word_matrix.shape[0]
+        n_components = max(2, min(64, n_features - 1, n_samples - 1))
+        if n_components >= 2:
+            self.svd_model = TruncatedSVD(n_components=n_components, random_state=42)
+            dense_vecs = self.svd_model.fit_transform(self.word_matrix)
+            norms = np.linalg.norm(dense_vecs, axis=1, keepdims=True)
+            self.dense_matrix = dense_vecs / np.maximum(norms, 1e-12)
+            self.dense_backend = f"local-svd-{n_components}d"
 
     def _encode_query_dense(self, query_str: str):
         if self.dense_matrix is None or not query_str:
             return None
-        try:
-            if self.openai_client is not None:
-                resp = self.openai_client.embeddings.create(
-                    model=self.embedding_model,
-                    input=[query_str],
-                )
-                q_vec = np.array(resp.data[0].embedding, dtype=np.float32)
-                q_vec = q_vec / max(float(np.linalg.norm(q_vec)), 1e-12)
-                return q_vec
-            if self.local_st_model is not None:
+        if self.local_st_model is not None:
+            try:
                 q_vec = self.local_st_model.encode([query_str], normalize_embeddings=True)[0]
                 return np.array(q_vec, dtype=np.float32)
-        except Exception:
-            return None
+            except Exception:
+                return None
+
+        if self.svd_model is not None:
+            q_sparse = self.word_vectorizer.transform([query_str])
+            q_vec = self.svd_model.transform(q_sparse)[0]
+            norm = float(np.linalg.norm(q_vec))
+            if norm > 1e-12:
+                return q_vec / norm
         return None
 
     @staticmethod
@@ -159,21 +138,19 @@ class InternshipSearchEngine:
 
         q_dense = self._encode_query_dense(query_str)
         if q_dense is not None and self.dense_matrix is not None:
-            raw_dense = np.dot(self.dense_matrix, q_dense)
-            # Rescale cosine similarity from typical [0.15, 0.85] text range to [0, 1]
-            dense_sim = np.clip((raw_dense - 0.15) / 0.70, 0.0, 1.0)
-            return 0.65 * dense_sim + 0.35 * lexical_sim, True
+            dense_sim = np.clip(np.dot(self.dense_matrix, q_dense), 0.0, 1.0)
+            return 0.50 * dense_sim + 0.50 * lexical_sim, True
 
         return lexical_sim, False
 
     def search_nlp(self, query: str, major: str = "", tech_skill: str = "", top_k: int = 6, candidate_limit: int = 12):
-        """Retrieve candidates with strict filters + Dense/Lexical hybrid similarity."""
+        """Strict filtering + Dense/Lexical hybrid similarity scoring."""
         query_str = (query or "").strip()
         major_str = (major or "").strip()
         skill_terms = [t.strip().lower() for t in re.split(r"[,;/]+", tech_skill or "") if t.strip()]
 
         if not query_str and not major_str and not skill_terms:
-            return self.structured_filter(major="", tech_skill="", top_k=candidate_limit)
+            return self.structured_filter(major="", tech_skill="", top_k=top_k)
 
         sim_scores, used_dense = (
             self._compute_hybrid_similarity(query_str)
@@ -196,8 +173,7 @@ class InternshipSearchEngine:
             raw_sim = float(sim_scores[idx]) if query_str else 0.0
             rel_sim = (raw_sim / max_sim) if (query_str and max_sim > 0) else 0.0
 
-            min_threshold = 0.08 if used_dense else 0.03
-            if query_str and not major_str and not skill_terms and raw_sim < min_threshold:
+            if query_str and not major_str and not skill_terms and raw_sim < 0.03:
                 continue
 
             score = 0.0
@@ -219,8 +195,9 @@ class InternshipSearchEngine:
 
         scored_items.sort(key=lambda x: x[0], reverse=True)
 
+        limit = min(top_k, candidate_limit)
         results = []
-        for score, idx, matched_skills in scored_items[:candidate_limit]:
+        for score, idx, matched_skills in scored_items[:limit]:
             row_dict = self._sanitize_record(self.df.iloc[idx].to_dict())
             row_dict["match_score"] = round(min(99.0, max(1.0, score)), 1)
             row_dict["rationale"] = self._generate_rationale(
@@ -293,7 +270,7 @@ class InternshipSearchEngine:
         if matched_skills:
             reasons.append(f"skills match {', '.join(matched_skills)}")
         if query:
-            reasons.append("dense + lexical semantic match" if used_dense else "semantic match to query")
+            reasons.append("dense + lexical hybrid match" if used_dense else "lexical match to query")
 
         prefix = f"Relevant {title} at {company}"
         if reasons:
