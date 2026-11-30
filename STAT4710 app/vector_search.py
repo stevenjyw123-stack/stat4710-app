@@ -27,7 +27,8 @@ NOISE_WORDS = {
     "i", "am", "a", "an", "the", "to", "for", "of", "in", "on", "and", "or",
     "my", "me", "is", "are", "want", "improve", "which", "what", "who",
     "company", "companies", "fit", "best", "good", "at", "with", "student",
-    "internship", "intern", "role", "positions", "position", "please", "help",
+    "internship", "intern", "role", "roles", "position", "positions",
+    "posting", "postings", "job", "jobs", "looking", "please", "help",
 }
 
 TERM_EXPANSIONS = {
@@ -50,8 +51,11 @@ TERM_EXPANSIONS = {
 CANONICAL_VOCAB = [
     "python", "javascript", "typescript", "excel", "vba", "sql", "prophet",
     "tableau", "powerbi", "statistics", "statistical", "actuarial", "analytics",
-    "machine", "learning", "modeling", "forecasting", "valuation", "pricing",
-    "risk", "management", "visualization", "visualisation", "database", "agent",
+    "machine", "learning", "modeling", "modelling", "forecasting", "valuation",
+    "pricing", "reserving", "risk", "management", "visualization", "visualisation",
+    "database", "agent", "developer", "engineering", "automation", "dashboard",
+    "reporting", "insurance", "financial", "quantitative", "portfolio",
+    "consulting", "regression",
 ]
 
 
@@ -84,12 +88,12 @@ class InternshipSearchEngine:
         self.word_matrix = self.word_vectorizer.fit_transform(self.df["combined_text"])
         self.char_matrix = self.char_vectorizer.fit_transform(self.df["combined_text"])
 
-        # Build corpus vocabulary for typo / misspelling tolerance
-        corpus_words = set(CANONICAL_VOCAB)
+        # Known corpus terms skip typo correction; unknown typos match domain terms only
+        self.known_vocab = set(CANONICAL_VOCAB)
         for w in self.word_vectorizer.vocabulary_.keys():
             if " " not in w and len(w) >= 4 and w.isalpha():
-                corpus_words.add(w)
-        self.vocab_list = sorted(corpus_words)
+                self.known_vocab.add(w)
+        self.typo_targets = sorted(set(CANONICAL_VOCAB))
 
         self.dense_backend = "none"
         self.dense_matrix = None
@@ -124,9 +128,9 @@ class InternshipSearchEngine:
 
     def _correct_typo(self, token: str) -> str | None:
         t = (token or "").strip().lower()
-        if len(t) < 4 or not t.isalpha() or t in self.vocab_list:
+        if len(t) < 4 or not t.isalpha() or t in self.known_vocab:
             return None
-        matches = get_close_matches(t, self.vocab_list, n=1, cutoff=0.76)
+        matches = get_close_matches(t, self.typo_targets, n=1, cutoff=0.80)
         return matches[0] if matches else None
 
     @staticmethod
@@ -218,6 +222,14 @@ class InternshipSearchEngine:
         return False
 
     @staticmethod
+    def _truncate_words(text: str, max_len: int) -> str:
+        s = str(text or "").strip()
+        if len(s) <= max_len:
+            return s
+        cut = s[:max_len].rsplit(" ", 1)[0].rstrip(",;:|/- ")
+        return (cut if cut else s[:max_len]) + "..."
+
+    @staticmethod
     def _clean_advice(row: dict) -> str:
         raw = str(row.get("advice for future interns", "")).strip()
         if raw and raw.lower() not in {"nan", "none", "na", "n/a", "nil"}:
@@ -243,38 +255,35 @@ class InternshipSearchEngine:
         cleaned["advice_clean"] = InternshipSearchEngine._clean_advice(cleaned)
         return cleaned
 
-    def _compute_hybrid_similarity(self, effective_query: str) -> tuple[np.ndarray, bool]:
+    def _compute_hybrid_similarity(self, effective_query: str) -> tuple[np.ndarray, bool, np.ndarray, np.ndarray]:
         w_vec = self.word_vectorizer.transform([effective_query])
         c_vec = self.char_vectorizer.transform([effective_query])
         w_sim = cosine_similarity(w_vec, self.word_matrix).flatten()
-        # Slightly higher char n-gram weight to tolerate spelling variations
         c_sim = cosine_similarity(c_vec, self.char_matrix).flatten()
-        lexical_sim = 0.65 * w_sim + 0.35 * c_sim
+        lexical_sim = 0.70 * w_sim + 0.30 * c_sim
 
         q_dense = self._encode_query_dense(effective_query)
         if q_dense is not None and self.dense_matrix is not None:
             dense_sim = np.clip(np.dot(self.dense_matrix, q_dense), 0.0, 1.0)
-            return 0.50 * dense_sim + 0.50 * lexical_sim, True
+            return 0.50 * dense_sim + 0.50 * lexical_sim, True, w_sim, c_sim
 
-        return lexical_sim, False
+        return lexical_sim, False, w_sim, c_sim
 
     def search_nlp(self, query: str, major: str = "", tech_skill: str = "", top_k: int = 6, candidate_limit: int = 12):
-        """Typo-tolerant, abbreviation-expanded hybrid retrieval."""
+        """Typo-tolerant, abbreviation-expanded hybrid retrieval with strict filters."""
         query_str = (query or "").strip()
         major_str = (major or "").strip()
         skill_terms = [t.strip().lower() for t in re.split(r"[,;/]+", tech_skill or "") if t.strip()]
+        limit = min(top_k, candidate_limit)
 
-        if not query_str and not major_str and not skill_terms:
-            return self.structured_filter(major="", tech_skill="", top_k=top_k)
+        # Delegate filter-only and empty requests directly to structured_filter
+        if not query_str:
+            return self.structured_filter(major=major_str, tech_skill=tech_skill, top_k=limit)
 
         effective_query = self._build_effective_query(query_str, extra_terms=skill_terms)
-        focus_terms = self._extract_focus_terms(query_str) if query_str else []
+        focus_terms = self._extract_focus_terms(query_str)
 
-        sim_scores, used_dense = (
-            self._compute_hybrid_similarity(effective_query)
-            if effective_query
-            else (np.zeros(len(self.df)), False)
-        )
+        sim_scores, used_dense, w_sim, c_sim = self._compute_hybrid_similarity(effective_query)
         max_sim = float(sim_scores.max()) if len(sim_scores) > 0 and sim_scores.max() > 0 else 0.0
 
         scored_items = []
@@ -283,30 +292,33 @@ class InternshipSearchEngine:
             if not major_ok:
                 continue
 
-            skill_blob = f"{row.get('technical skills', '')} {row.get('tools and software', '')} {row.get('job description', '')} {row.get('job duties', '')}"
+            skill_blob = (
+                f"{row.get('technical skills', '')} {row.get('tools and software', '')} "
+                f"{row.get('job description', '')} {row.get('job duties', '')}"
+            )
             matched_skills = [t for t in skill_terms if self._term_in_text(t, skill_blob)]
+            if skill_terms and not matched_skills:
+                continue
 
             doc_blob = str(row.get("combined_text", ""))
             hit_focus = [t for t in focus_terms if self._term_in_text(t, doc_blob)]
             focus_ratio = (len(hit_focus) / len(focus_terms)) if focus_terms else 0.0
 
-            raw_sim = float(sim_scores[idx]) if effective_query else 0.0
-            rel_sim = (raw_sim / max_sim) if (effective_query and max_sim > 0) else 0.0
+            raw_sim = float(sim_scores[idx])
+            rel_sim = (raw_sim / max_sim) if max_sim > 0 else 0.0
 
-            if query_str and not major_str and not skill_terms and raw_sim < 0.015 and not hit_focus:
-                continue
+            # Reject OOV / off-topic queries that lack lexical or strong semantic signal
+            if not major_str and not skill_terms:
+                if raw_sim < 0.05:
+                    continue
+                if self.local_st_model is None and w_sim[idx] < 0.02 and not hit_focus and c_sim[idx] < 0.28:
+                    continue
 
-            score = 0.0
-            if query_str:
-                score += 55.0 * rel_sim + 18.0 * focus_ratio
+            score = 55.0 * rel_sim + 18.0 * focus_ratio
             if major_str:
-                score += 20.0 if not query_str else 15.0
+                score += 15.0
             if skill_terms:
-                if matched_skills:
-                    ratio = len(matched_skills) / len(skill_terms)
-                    score += (25.0 if not query_str else 18.0) * ratio
-                else:
-                    score += 8.0 * rel_sim
+                score += 18.0 * (len(matched_skills) / len(skill_terms))
 
             if score > 0 and str(row.get("advice for future interns", "")).strip():
                 score = min(99.0, score + 1.5)
@@ -318,7 +330,6 @@ class InternshipSearchEngine:
 
         scored_items.sort(key=lambda x: x[0], reverse=True)
 
-        limit = min(top_k, candidate_limit)
         results = []
         for score, idx, matched_skills, hit_focus in scored_items[:limit]:
             row_dict = self._sanitize_record(self.df.iloc[idx].to_dict())
@@ -336,16 +347,9 @@ class InternshipSearchEngine:
         return results
 
     def structured_filter(self, major: str = "", tech_skill: str = "", top_k: int = 6):
-        """Structured filtering with typo correction & abbreviation expansion."""
+        """Strict structured filtering with typo correction & abbreviation expansion."""
         major_str = (major or "").strip()
         skill_terms = [t.strip().lower() for t in re.split(r"[,;/]+", tech_skill or "") if t.strip()]
-
-        sim_scores, _ = (
-            self._compute_hybrid_similarity(" ".join(self._build_effective_query("", skill_terms).split()))
-            if skill_terms
-            else (np.zeros(len(self.df)), False)
-        )
-        max_sim = float(sim_scores.max()) if len(sim_scores) > 0 and sim_scores.max() > 0 else 0.0
 
         scored_items = []
         for idx, row in self.df.iterrows():
@@ -353,20 +357,20 @@ class InternshipSearchEngine:
             if major_str and not major_match:
                 continue
 
-            skill_blob = f"{row.get('technical skills', '')} {row.get('tools and software', '')} {row.get('job description', '')} {row.get('job duties', '')}"
+            skill_blob = (
+                f"{row.get('technical skills', '')} {row.get('tools and software', '')} "
+                f"{row.get('job description', '')} {row.get('job duties', '')}"
+            )
             matched_skills = [t for t in skill_terms if self._term_in_text(t, skill_blob)]
-            rel_sim = (float(sim_scores[idx]) / max_sim) if (skill_terms and max_sim > 0) else 0.0
+            if skill_terms and not matched_skills:
+                continue
 
             if major_str and skill_terms:
-                ratio = (len(matched_skills) / len(skill_terms)) if matched_skills else 0.25 * rel_sim
-                score = 68.0 + 28.0 * ratio
+                score = 72.0 + 24.0 * (len(matched_skills) / len(skill_terms))
             elif major_str:
                 score = 84.0
             elif skill_terms:
-                if matched_skills:
-                    score = 68.0 + 22.0 * (len(matched_skills) / len(skill_terms))
-                else:
-                    score = 35.0 + 30.0 * rel_sim
+                score = 68.0 + 22.0 * (len(matched_skills) / len(skill_terms))
             else:
                 score = 60.0
 
@@ -379,7 +383,7 @@ class InternshipSearchEngine:
             row_dict = self._sanitize_record(self.df.iloc[idx].to_dict())
             row_dict["match_score"] = round(min(99.0, score), 1)
             m_flag = "Matched" if major_str else "Any"
-            s_flag = ", ".join(matched_skills) if matched_skills else ("Any" if not skill_terms else "Semantic/Expanded")
+            s_flag = ", ".join(matched_skills) if matched_skills else "Any"
             row_dict["rationale"] = f"Filtered match — Major: {m_flag}; Skill/Tool: {s_flag}."
             results.append(row_dict)
 
@@ -394,8 +398,8 @@ class InternshipSearchEngine:
         row: dict,
         used_dense: bool = False,
     ) -> str:
-        skills = row.get("technical skills", "").strip()
-        courses = row.get("courses mentioned", "").strip()
+        skills = self._truncate_words(row.get("technical skills", ""), 105)
+        courses = self._truncate_words(row.get("courses mentioned", ""), 75)
         company = row.get("company", "Host Organization")
         title = row.get("job title", "Internship Role")
 
@@ -413,7 +417,7 @@ class InternshipSearchEngine:
         if reasons:
             prefix += f" ({'; '.join(reasons)})"
         if skills:
-            prefix += f" — Technical skills: {skills[:105]}"
+            prefix += f" — Technical skills: {skills}"
         if courses and courses.lower() != "nan":
-            prefix += f" | Courses: {courses[:75]}"
+            prefix += f" | Courses: {courses}"
         return prefix + "."

@@ -53,7 +53,7 @@ def recommend_internships():
         mode = data.get("mode", "nlp")
         top_k = max(1, min(6, int(data.get("top_k") or 6)))
 
-        if mode == "filter" and not query:
+        if not query:
             results = search_engine.structured_filter(major=major, tech_skill=tech_skill, top_k=top_k)
         else:
             results = search_engine.search_nlp(
