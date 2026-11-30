@@ -113,17 +113,17 @@
             </div>
         </section>
 
-        <!-- Tab 2: AI Chatbot & Recommendation -->
+        <!-- Tab 2: Posting Search & Recommendation -->
         <section id="module-recommender" class="hidden space-y-6">
             <div class="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
-                <h3 class="text-xl font-bold text-slate-800">Internship Recommendation & Advice Assistant</h3>
-                <p class="text-xs text-slate-500">Tip: Include your major, completed courses (e.g., STAT3901, STAT3100), or target skills for more specific matches.</p>
+                <h3 class="text-xl font-bold text-slate-800">Internship Posting Search & Advice Assistant</h3>
+                <p class="text-xs text-slate-500">Tip: Enter role/topic keywords (e.g., machine learning postings, actuarial valuation) or combine Major and Skill filters.</p>
 
                 <div class="space-y-4">
                     <div>
-                        <label class="block text-sm font-semibold text-slate-600 mb-1">Ask Your Question</label>
+                        <label class="block text-sm font-semibold text-slate-600 mb-1">Query / Posting Search</label>
                         <input type="text" id="chat-query"
-                               placeholder="e.g., I am a Statistics student and want to improve my Python skills, which companies fit best?"
+                               placeholder="e.g., machine learning postings, risk analytics, Python automation"
                                class="w-full border border-slate-300 rounded-lg px-4 py-2 focus:ring-2 focus:ring-indigo-500 focus:outline-none">
                     </div>
 
@@ -160,10 +160,10 @@
                 </div>
             </div>
 
-            <!-- Question Echo & Conversational Advice Box -->
+            <!-- Query Echo & Guidance Box -->
             <div id="assistant-box" class="hidden bg-indigo-50 border border-indigo-200 p-5 rounded-xl space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="text-xs font-bold uppercase text-indigo-700">Your Question</div>
+                    <div class="text-xs font-bold uppercase text-indigo-700">Search Query</div>
                     <div id="engine-badges" class="flex flex-wrap gap-1.5"></div>
                 </div>
                 <div id="echo-question" class="text-sm font-semibold text-slate-900"></div>
@@ -174,7 +174,7 @@
             <!-- Recommendation Results Display -->
             <div id="results-container" class="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div class="md:col-span-2 text-center py-12 text-slate-400">
-                    Enter a question or select filters above to view internship recommendations and intern advice.
+                    Enter a query or select filters above to view internship matches and intern advice.
                 </div>
             </div>
         </section>
@@ -357,7 +357,7 @@
 
             btn.disabled = true;
             btn.classList.add("opacity-60");
-            container.innerHTML = `<div class="md:col-span-2 text-center py-8 text-indigo-600 font-semibold">Searching internship records and verifying with AI...</div>`;
+            container.innerHTML = `<div class="md:col-span-2 text-center py-8 text-indigo-600 font-semibold">Searching internship records and compiling intern advice...</div>`;
 
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 18000);
@@ -388,11 +388,7 @@
                 } else {
                     badges.push(`<span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">Hybrid Lexical</span>`);
                 }
-                if (data.llm_active) {
-                    badges.push(`<span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">LLM Verified</span>`);
-                } else {
-                    badges.push(`<span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">Local Mode</span>`);
-                }
+                badges.push(`<span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">Embedding Active</span>`);
                 document.getElementById("engine-badges").innerHTML = badges.join("");
 
                 if (!res.ok || !data.results || data.results.length === 0) {
